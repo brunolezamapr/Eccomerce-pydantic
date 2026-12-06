@@ -1,5 +1,5 @@
 from pydantic import ValidationError
-from modelos import OrdenCompra
+from store.modelos import OrdenCompra
 
 
 class GestorOrdenes:
@@ -28,3 +28,5 @@ class GestorOrdenes:
 
     def __getitem__(self, index: int) -> OrdenCompra:
         return self._ordenes_procesadas[index]
+
+    
