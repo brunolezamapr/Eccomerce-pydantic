@@ -8,7 +8,7 @@ from pydantic import (
     computed_field,
     model_validator,
 )
-
+from typing import Literal
 
 class Cliente(BaseModel):
     model_config = ConfigDict(frozen=True, str_strip_whitespace=True)
@@ -60,3 +60,4 @@ class OrdenCompra(BaseModel):
     def total_pagar(self) -> float:
         subtotal_bruto = sum(item.subtotal for item in self.items)
         return round(subtotal_bruto * (1 - self.descuento_pct / 100), 2)
+
