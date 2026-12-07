@@ -31,6 +31,15 @@ class GestorOrdenes:
         archivo = Path(ruta)
         if archivo.exists():
             self._ordenes_procesadas = adaptador_ordenes.validate_json(archivo.read_bytes())
+
+    def eliminar_por_folio(self,folio:str) -> bool:
+        folio_norm = folio.strip().upper()
+        for orden in self._ordenes_procesadas:
+            if orden.folio == folio_norm:
+                self._ordenes_procesadas.remove(orden)
+                return True
+
+        return False
             
 
     @property
