@@ -116,3 +116,48 @@ def test_5_persistencia_en_disco(tmp_path):
     gestor.cargar_desde_disco(str(archivo_temporal))
     assert len(gestor) == 1
     assert gestor[0].folio == "ORD-DISK-01"
+
+    def test_6_eliminar_orden_y_404_al_repetir():
+        payload = {
+        "folio": "ORD-DEL-01",
+        "cliente": {
+            "id_cliente": "CLI-7777",
+            "nombre": "Sofia Mendez",
+            "email": "sofia@ejemplo.com",
+        },
+        "items": [{"sku": "MON-01", "precio_unitario": 700.0, "cantidad": 1}],
+        }
+        client.post("/ordenes", json=payload)
+
+    # 1. Eliminación exitosa -> 204 No Content
+        resp_del = client.delete("/ordenes/ORD-DEL-01")
+        assert resp_del.status_code == 204
+
+    # 2. Intentar eliminar de nuevo -> 404 Not Found
+        resp_del_rep = client.delete("/ordenes/ORD-DEL-01")
+        assert resp_del_rep.status_code == 404
+
+
+def test_7_paginacion_y_header_middleware():
+    for i in range(1, 4):
+        client.post(
+            "/ordenes",
+            json={
+                "folio": f"ORD-PAG-0{i}",
+                "cliente": {
+                    "id_cliente": "CLI-8888",
+                    "nombre": "Test Paginacion",
+                    "email": "pag@ejemplo.com",
+                },
+                "items": [{"sku": "ITEM-1", "precio_unitario": 600.0, "cantidad": 1}],
+            },
+        )
+
+    # Pedir página con skip=1 y limit=1
+    resp = client.get("/ordenes", params={"skip": 1, "limit": 1})
+    assert resp.status_code == 200
+    assert len(resp.json()) == 1
+    assert resp.json()[0]["folio"] == "ORD-PAG-02"
+
+    # Verificar encabezado del middleware HTTP
+    assert "X-Process-Time-Ms" in resp.headers
