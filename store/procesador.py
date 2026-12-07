@@ -1,5 +1,9 @@
 from pydantic import ValidationError
 from store.modelos import OrdenCompra
+from pydantic import TypeAdapter
+from pathlib import Path
+
+adaptador_ordenes = TypeAdapter(list[OrdenCompra])
 
 
 class GestorOrdenes:
@@ -18,6 +22,16 @@ class GestorOrdenes:
 
     def exportar_resumen_json(self, orden: OrdenCompra) -> str:
         return orden.model_dump_json(indent=2)
+
+    def guardar_en_disco(self,ruta: str = "ordenes_db.json") -> None:
+        Path(ruta).write_bytes(adaptador_ordenes.dump_json(self._ordenes_procesadas,indent=2))
+        
+
+    def cargar_desde_disco(self,ruta: str = "ordenes_db.json") -> None:
+        archivo = Path(ruta)
+        if archivo.exists():
+            self._ordenes_procesadas = adaptador_ordenes.validate_json(archivo.read_bytes())
+            
 
     @property
     def ingresos_totales(self) -> float:
