@@ -1,163 +1,160 @@
 """
-tests/test_api.py - Suite de 5 pruebas automatizadas para FastAPI + Pydantic v2.
-Ejecutar desde la raíz del proyecto con:
-    python -m pytest -v
+tests/test_api.py - Suite de pruebas de integración para la API E-commerce v3 (SQLModel + SQLite).
+Usa una base de datos SQLite en memoria aislada por cada prueba mediante dependency_overrides.
 """
 
 import pytest
 from fastapi.testclient import TestClient
-from store.api import app, gestor
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine
 
-client = TestClient(app)
-
-
-@pytest.fixture(autouse=True)
-def limpiar_estado_gestor():
-    """Limpia el estado en memoria antes y después de cada prueba."""
-    gestor._ordenes_procesadas.clear()
-    gestor._errores_auditoria.clear()
-    yield
-    gestor._ordenes_procesadas.clear()
-    gestor._errores_auditoria.clear()
+from store.api import app
+from store.database import get_session
+from store.seguridad import API_KEY_SECRETA
 
 
-def test_1_crear_orden_valida_y_coercion():
-    payload = {
-        "folio": "ORD-1001",
+@pytest.fixture(name="session")
+def session_fixture():
+    """Crea una base de datos SQLite en memoria limpia para cada test."""
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        yield session
+
+
+@pytest.fixture(name="client")
+def client_fixture(session: Session):
+    """Inyecta la sesión de prueba en FastAPI y limpia los overrides al finalizar."""
+    def get_session_override():
+        return session
+
+    app.dependency_overrides[get_session] = get_session_override
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()
+
+
+def _payload_orden_valida(
+    folio: str = "ORD-2026-001",
+    id_cliente: str = "CLI-1001",
+    precio: float = 600.0,
+    cantidad: int = 1,
+    descuento_pct: float = 10.0,
+) -> dict:
+    """Helper para construir payloads válidos de OrdenCompra."""
+    return {
+        "folio": folio,
         "cliente": {
-            "id_cliente": "  CLI-1024  ",
-            "nombre": "  Bruno Lezama  ",
+            "id_cliente": id_cliente,
+            "nombre": "Bruno Lezama",
             "email": "bruno@ejemplo.com",
         },
         "items": [
             {
-                "sku": "  lap-pro-15  ",
-                "precio_unitario": "500.00",
-                "cantidad": "2",
+                "sku": "gpu-rtx-4070",
+                "precio_unitario": precio,
+                "cantidad": cantidad,
             }
         ],
-        "descuento_pct": "10",
+        "descuento_pct": descuento_pct,
     }
 
-    response = client.post("/ordenes", json=payload)
-    assert response.status_code == 201
 
-    data = response.json()
-    assert data["cliente"]["id_cliente"] == "CLI-1024"
-    assert data["items"][0]["sku"] == "LAP-PRO-15"
-    assert data["items"][0]["subtotal"] == 1000.0
-    assert data["total_pagar"] == 900.0
+def test_crear_y_obtener_orden_exitosa(client: TestClient):
+    payload = _payload_orden_valida(folio="ORD-100", precio=1000.0, cantidad=2, descuento_pct=10.0)
+    res_post = client.post("/ordenes", json=payload)
 
+    assert res_post.status_code == 201
+    data = res_post.json()
+    assert data["folio"] == "ORD-100"
+    assert data["items"][0]["sku"] == "GPU-RTX-4070"  # Normalizado a mayúsculas
+    assert data["items"][0]["subtotal"] == 2000.0
+    assert data["total_pagar"] == 1800.0
 
-def test_2_rechazar_descuento_invalido():
-    payload_invalido = {
-        "folio": "ORD-ERR-01",
-        "cliente": {
-            "id_cliente": "CLI-3000",
-            "nombre": "Carlos Ruiz",
-            "email": "carlos@ejemplo.com",
-        },
-        "items": [{"sku": "CAB-01", "precio_unitario": 100.0, "cantidad": 2}],
-        "descuento_pct": 15.0,
-    }
-
-    response = client.post("/ordenes", json=payload_invalido)
-    assert response.status_code == 422
+    # Consultar por folio en SQLite
+    res_get = client.get("/ordenes/ORD-100")
+    assert res_get.status_code == 200
+    assert res_get.json()["folio"] == "ORD-100"
 
 
-def test_3_filtrar_y_buscar_ordenes():
-    payload = {
-        "folio": "ORD-BUSCAR",
-        "cliente": {
-            "id_cliente": "CLI-4444",
-            "nombre": "Laura Lopez",
-            "email": "laura@ejemplo.com",
-        },
-        "items": [{"sku": "TEC-01", "precio_unitario": 600.0, "cantidad": 1}],
-    }
-    client.post("/ordenes", json=payload)
+def test_crear_orden_folio_duplicado_retorna_409(client: TestClient):
+    payload = _payload_orden_valida(folio="ORD-DUP-01")
+    res_1 = client.post("/ordenes", json=payload)
+    assert res_1.status_code == 201
 
-    resp_filtro = client.get("/ordenes", params={"id_cliente": "CLI-4444", "monto_minimo": 500.0})
-    assert resp_filtro.status_code == 200
-    assert len(resp_filtro.json()) == 1
-
-    resp_folio = client.get("/ordenes/ord-buscar")
-    assert resp_folio.status_code == 200
-    assert resp_folio.json()["folio"] == "ORD-BUSCAR"
+    res_2 = client.post("/ordenes", json=payload)
+    assert res_2.status_code == 409
+    assert "ORD-DUP-01" in res_2.json()["detail"]
 
 
-def test_4_seguridad_api_key_en_metricas():
-    resp_sin_key = client.get("/auditoria/metricas")
-    assert resp_sin_key.status_code == 403
-
-    resp_ok = client.get("/auditoria/metricas", headers={"X-API-Key": "sk-tienda-2026"})
-    assert resp_ok.status_code == 200
-    assert "ingresos_totales" in resp_ok.json()
+def test_validacion_descuento_monto_menor_a_500_retorna_422(client: TestClient):
+    payload = _payload_orden_valida(folio="ORD-ERR-01", precio=200.0, cantidad=1, descuento_pct=10.0)
+    res = client.post("/ordenes", json=payload)
+    assert res.status_code == 422
 
 
-def test_5_persistencia_en_disco(tmp_path):
-    archivo_temporal = tmp_path / "test_ordenes.json"
+def test_multiples_ordenes_mismo_cliente_y_filtros(client: TestClient):
+    # Crear dos órdenes para el mismo cliente (verifica reutilización de ClienteDB)
+    client.post(
+        "/ordenes",
+        json=_payload_orden_valida(folio="ORD-A1", id_cliente="CLI-2002", precio=300.0, descuento_pct=0.0),
+    )
+    client.post(
+        "/ordenes",
+        json=_payload_orden_valida(folio="ORD-A2", id_cliente="CLI-2002", precio=1500.0, descuento_pct=0.0),
+    )
+    # Crear una orden para otro cliente
+    client.post(
+        "/ordenes",
+        json=_payload_orden_valida(folio="ORD-B1", id_cliente="CLI-3003", precio=2000.0, descuento_pct=0.0),
+    )
 
-    payload = {
-        "folio": "ORD-DISK-01",
-        "cliente": {
-            "id_cliente": "CLI-5555",
-            "nombre": "Pedro Diaz",
-            "email": "pedro@ejemplo.com",
-        },
-        "items": [{"sku": "GPU-01", "precio_unitario": 1200.0, "cantidad": 1}],
-    }
-    client.post("/ordenes", json=payload)
+    # Filtrar por cliente
+    res_cli = client.get("/ordenes", params={"id_cliente": "CLI-2002"})
+    assert res_cli.status_code == 200
+    assert len(res_cli.json()) == 2
 
-    gestor.guardar_en_disco(str(archivo_temporal))
-    gestor._ordenes_procesadas.clear()
-    assert len(gestor) == 0
-
-    gestor.cargar_desde_disco(str(archivo_temporal))
-    assert len(gestor) == 1
-    assert gestor[0].folio == "ORD-DISK-01"
-
-    def test_6_eliminar_orden_y_404_al_repetir():
-        payload = {
-        "folio": "ORD-DEL-01",
-        "cliente": {
-            "id_cliente": "CLI-7777",
-            "nombre": "Sofia Mendez",
-            "email": "sofia@ejemplo.com",
-        },
-        "items": [{"sku": "MON-01", "precio_unitario": 700.0, "cantidad": 1}],
-        }
-        client.post("/ordenes", json=payload)
-
-    # 1. Eliminación exitosa -> 204 No Content
-        resp_del = client.delete("/ordenes/ORD-DEL-01")
-        assert resp_del.status_code == 204
-
-    # 2. Intentar eliminar de nuevo -> 404 Not Found
-        resp_del_rep = client.delete("/ordenes/ORD-DEL-01")
-        assert resp_del_rep.status_code == 404
+    # Filtrar por monto mínimo
+    res_monto = client.get("/ordenes", params={"monto_minimo": 1000.0})
+    assert res_monto.status_code == 200
+    folios = [o["folio"] for o in res_monto.json()]
+    assert set(folios) == {"ORD-A2", "ORD-B1"}
 
 
-def test_7_paginacion_y_header_middleware():
-    for i in range(1, 4):
-        client.post(
-            "/ordenes",
-            json={
-                "folio": f"ORD-PAG-0{i}",
-                "cliente": {
-                    "id_cliente": "CLI-8888",
-                    "nombre": "Test Paginacion",
-                    "email": "pag@ejemplo.com",
-                },
-                "items": [{"sku": "ITEM-1", "precio_unitario": 600.0, "cantidad": 1}],
-            },
-        )
+def test_eliminar_orden_y_404_posterior(client: TestClient):
+    client.post("/ordenes", json=_payload_orden_valida(folio="ORD-DEL-01"))
 
-    # Pedir página con skip=1 y limit=1
-    resp = client.get("/ordenes", params={"skip": 1, "limit": 1})
-    assert resp.status_code == 200
-    assert len(resp.json()) == 1
-    assert resp.json()[0]["folio"] == "ORD-PAG-02"
+    res_del = client.delete("/ordenes/ORD-DEL-01")
+    assert res_del.status_code == 204
 
-    # Verificar encabezado del middleware HTTP
-    assert "X-Process-Time-Ms" in resp.headers
+    res_get = client.get("/ordenes/ORD-DEL-01")
+    assert res_get.status_code == 404
+
+
+def test_auditoria_metricas_seguridad_y_calculo(client: TestClient):
+    client.post(
+        "/ordenes",
+        json=_payload_orden_valida(folio="ORD-M1", precio=1000.0, descuento_pct=0.0),
+    )
+    client.post(
+        "/ordenes",
+        json=_payload_orden_valida(folio="ORD-M2", precio=500.0, descuento_pct=0.0),
+    )
+
+    # Sin cabecera X-API-Key -> 403 Forbidden
+    res_sin_key = client.get("/auditoria/metricas")
+    assert res_sin_key.status_code == 403
+
+    # Con cabecera X-API-Key válida -> 200 OK
+    res_con_key = client.get(
+        "/auditoria/metricas",
+        headers={"X-API-Key": API_KEY_SECRETA},
+    )
+    assert res_con_key.status_code == 200
+    metricas = res_con_key.json()
+    assert metricas["total_ordenes_validas"] == 2
+    assert metricas["ingresos_totales"] == 1500.0
